@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>実コース完全版：Rmin対応・復帰状態管理 内部確認修正版</title>
+<title>実コース完全版：Rmin対応・復帰状態管理 堅牢化版</title>
 <style>
 :root{--bg:#0f172a;--panel:#102033;--text:#f3f4f6;--muted:#c9d2dc;--water:#8edbea;--route:#f7d86a;--track:#1f4ea8;--gate:#22c55e;--align:#fb923c;--recovery:#a855f7;--red:#ff4b55;--look:#8b5cf6;}
 *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -26,8 +26,8 @@ label{display:grid;grid-template-columns:154px 1fr 62px;gap:8px;align-items:cent
     <div class="canvasBox"><h2>船中心拡大</h2><canvas id="local" width="760" height="820"></canvas></div>
   </div>
   <div class="panel">
-    <h1>Rmin対応：外乱復帰ゲート＋発動/成功失敗判定デモ プレビュー修正版</h1>
-    <p class="note">通常時は事前生成したRmin円弧ゲート＋整流ゲートを追従します。大きく外れた場合は、現在位置・現在方位から元のゲート列へ戻るための一時的な復帰ゲートを生成します。今回の版では、復帰ゲートも最小旋回半径Rminを満たすDubins型の経路から生成します。さらに、復帰計算の発動条件、復帰中の成功/失敗監視、失敗時の再計算と安全退避を追加しています。</p>
+    <h1>Rmin対応：外乱復帰ゲート＋発動/成功失敗判定デモ 堅牢化版</h1>
+    <p class="note">通常時は事前生成したRmin円弧ゲート＋整流ゲートを追従します。大きく外れた場合は、現在位置・現在方位から元のゲート列へ戻るための一時的な復帰ゲートを生成します。今回の版では、復帰ゲートも最小旋回半径Rminを満たすDubins型の経路から生成します。さらに、復帰計算の発動条件、復帰中の成功/失敗監視、失敗時の再計算と安全退避を追加しています。今回の版では、退避用Dubins経路が作れない場合のフォールバックも、直線ではなくRmin円弧＋直線で生成します。</p>
     <div class="controls">
       <button class="primary" id="toggle">開始 / 一時停止</button>
       <button id="step">1ステップ</button>
@@ -137,6 +137,9 @@ window.onerror=function(msg,src,line,col,err){const box=document.getElementById(
 const $=id=>document.getElementById(id);
 const controlIds=['clearance','rmin','gateCount','arcScale','alignCount','alignLength','speed','timeScale','lookFar','lookNear','nearRadius','gateLead','gain','turnTau','softThreshold','offThreshold','emergencyThreshold','holdTime','stuckTime','improveMargin','headingCheckDistance','headingErrorLimit','dubinsRatioLimit','buoyDanger','searchAhead','recoveryCount','recoveryLength','recoveryFailThreshold','recoveryHoldTime','recoveryGrace','recoveryStuckTime','recoveryMaxTime','maxRetry','escapeDistance','cooldown','localRadius'];
 
+const NAV_MODE={NORMAL:'NORMAL',WARNING:'WARNING',RECOVERY:'RECOVERY',SAFE_ESCAPE:'SAFE_ESCAPE'};
+const TEMP_KIND={NONE:'none',RECOVERY:'recovery',ESCAPE:'escape'};
+
 const raw={
  A:{lon:136.07198,lat:35.45327}, B:{lon:136.07399,lat:35.44437}, C:{lon:136.07628,lat:35.43214}, D:{lon:136.09377,lat:35.42587},
  E:{lon:136.12038,lat:35.42542}, F:{lon:136.14585,lat:35.43055}, G:{lon:136.12081,lat:35.44150}, H:{lon:136.09429,lat:35.44196}
@@ -144,7 +147,7 @@ const raw={
 const routeNames=['A','B','C','D','E','F','G','H','C','B','A'];
 const eventLabels=['B往路','C往路','D','E','F','G','H','C復路','B復路'];
 let pts={}, route=[], eventGroups=[], originalGates=[], originalPath=[], originalCum=[];
-let gates=[], path=[], cum=[], totalLen=0, recoveryMode=false, recoveryGateCount=0, nextOrigIdx=0, lastRejoin='-', tempKind='none', navMode='NORMAL';
+let gates=[], path=[], cum=[], totalLen=0, recoveryMode=false, recoveryGateCount=0, nextOrigIdx=0, lastRejoin='-', tempKind=TEMP_KIND.NONE, navMode=NAV_MODE.NORMAL;
 let ship, trail=[], activeGate=0, running=false, lastFrame=performance.now(), simTime=0, recoveries=0, autoRecovery=true, recoveryCooldown=0, lastOff=0, lookPoint=null, modeText='初期化';
 let offTimer=0, stuckTimer=0, bestGateDist=Infinity, recoveryRetryCount=0, recoveryFailures=0, currentRecoveryRejoin=-1, failedTargets=[];
 let recoveryStartTime=0, recoveryOffTimer=0, recoveryStuckTimer=0, recoveryProgressTimer=0, bestRecoveryGateDist=Infinity, bestRecoveryS=0, lastRecoveryMetric='-';
@@ -274,6 +277,54 @@ function poseOnDubins(plan,distAlong){
   const c=Math.cos(plan.start.theta), s=Math.sin(plan.start.theta);
   return {x:plan.start.x+R*(c*pose.x-s*pose.y), y:plan.start.y+R*(s*pose.x+c*pose.y), theta:wrap(plan.start.theta+pose.psi)};
 }
+function minBuoyDistanceOnDubins(plan,samples=14){
+  let best=Infinity;
+  if(!plan) return best;
+  for(let i=1;i<=samples;i++){
+    const p=poseOnDubins(plan, plan.total*i/(samples+1));
+    for(let j=1;j<route.length-1;j++){
+      best=Math.min(best,dist(p,route[j]));
+    }
+  }
+  return best;
+}
+function poseOnEscapeFallbackArc(startPose,escapeTheta,escapeDist,R,sAlong){
+  const dpsi=wrap(escapeTheta-startPose.theta);
+  const sign=dpsi>=0?1:-1;
+  const turnAng=Math.abs(dpsi);
+  const arcLen=turnAng*R;
+  const k=sign/R;
+
+  if(sAlong<=arcLen && arcLen>1e-9){
+    const q=sAlong/R;
+    const th=wrap(startPose.theta+sign*q);
+    return {
+      x:startPose.x+(1/k)*(Math.sin(th)-Math.sin(startPose.theta)),
+      y:startPose.y-(1/k)*(Math.cos(th)-Math.cos(startPose.theta)),
+      theta:th
+    };
+  }
+
+  let base;
+  if(arcLen>1e-9){
+    const th=wrap(startPose.theta+sign*turnAng);
+    base={
+      x:startPose.x+(1/k)*(Math.sin(th)-Math.sin(startPose.theta)),
+      y:startPose.y-(1/k)*(Math.cos(th)-Math.cos(startPose.theta)),
+      theta:th
+    };
+  }else{
+    base={x:startPose.x,y:startPose.y,theta:startPose.theta};
+  }
+
+  const straight=Math.max(0,sAlong-arcLen);
+  return {
+    x:base.x+straight*Math.cos(escapeTheta),
+    y:base.y+straight*Math.sin(escapeTheta),
+    theta:escapeTheta
+  };
+}
+
 function makeAlignGates(a,b,count,limit,label){
   const out=[]; if(count<=0) return out; const d=dist(a,b); if(d<1e-6) return out;
   const u0={x:Math.cos(a.theta),y:Math.sin(a.theta)}, u1={x:Math.cos(b.theta),y:Math.sin(b.theta)}; const L=Math.min(0.42*d,limit);
@@ -306,8 +357,8 @@ function rebuildActivePath(startPoint=null){
   path=needGoal ? [start,...gates,goal] : [start,...gates];
   cum=computeCumFor(path); totalLen=cum.total;
 }
-function resetActiveToOriginal(){gates=originalGates.slice(nextOrigIdx); recoveryMode=false; recoveryGateCount=0; rebuildActivePath(ship||route[0]); activeGate=0; lastRejoin='通常';}
-function buildScenario(){makeRoute(); buildOriginalGates(); nextOrigIdx=0; gates=originalGates.slice(); recoveryMode=false; recoveryGateCount=0; tempKind='none'; navMode='NORMAL'; ship={x:route[0].x,y:route[0].y,psi:angleOf(sub(originalGates[0],route[0])),kappa:0,kappaCmd:0,r:0}; rebuildActivePath(route[0]); computeGlobalView();}
+function resetActiveToOriginal(){nextOrigIdx=safeOrigIndex(nextOrigIdx); gates=remainingOriginalGatesFrom(nextOrigIdx); recoveryMode=false; recoveryGateCount=0; tempKind=TEMP_KIND.NONE; navMode=NAV_MODE.NORMAL; rebuildActivePath(ship||route[0]); activeGate=0; clampRuntimeIndices(); lastRejoin='通常';}
+function buildScenario(){makeRoute(); buildOriginalGates(); nextOrigIdx=0; gates=originalGates.slice(); recoveryMode=false; recoveryGateCount=0; tempKind=TEMP_KIND.NONE; navMode=NAV_MODE.NORMAL; ship={x:route[0].x,y:route[0].y,psi:angleOf(sub(originalGates[0],route[0])),kappa:0,kappaCmd:0,r:0}; rebuildActivePath(route[0]); clampRuntimeIndices(); computeGlobalView();}
 
 function sampleAtS(s){s=clamp(s,0,totalLen); for(let i=1;i<path.length;i++){if(cum[i]>=s){const a=path[i-1],b=path[i]; const q=(s-cum[i-1])/Math.max(cum[i]-cum[i-1],1e-9); return{x:lerp(a.x,b.x,q),y:lerp(a.y,b.y,q),s};}} const p=path[path.length-1]; return{x:p.x,y:p.y,s:totalLen};}
 function gateS(idx){return cum[Math.min(idx+1,cum.length-1)]||0;}
@@ -322,6 +373,13 @@ function nearestBuoy(p){let best=null,d=Infinity; for(let i=1;i<route.length-1;i
 function nearestBuoyDist(p){return nearestBuoy(p).d;}
 function resetNormalMetrics(){offTimer=0; stuckTimer=0; bestGateDist=Infinity;}
 function resetRecoveryMetrics(){recoveryStartTime=simTime; recoveryOffTimer=0; recoveryStuckTimer=0; recoveryProgressTimer=0; bestRecoveryGateDist=Infinity; bestRecoveryS=0; lastRecoveryMetric='開始';}
+function safeOrigIndex(idx){return clamp(Math.round(Number.isFinite(idx)?idx:0),0,originalGates.length);}
+function clampRuntimeIndices(){
+  nextOrigIdx=safeOrigIndex(nextOrigIdx);
+  recoveryGateCount=clamp(Math.round(Number.isFinite(recoveryGateCount)?recoveryGateCount:0),0,gates.length);
+  activeGate=clamp(Math.round(Number.isFinite(activeGate)?activeGate:0),0,gates.length);
+}
+function remainingOriginalGatesFrom(idx){return originalGates.slice(safeOrigIndex(idx));}
 function directGateHeadingError(){if(activeGate>=gates.length) return 0; return Math.abs(wrap(angleOf(sub(gates[activeGate],ship))-ship.psi));}
 function dubinsLengthToGate(g){const plan=dubinsPlan({x:ship.x,y:ship.y,theta:ship.psi},{x:g.x,y:g.y,theta:g.theta},Rmin()); return plan?plan.total:Infinity;}
 function effectiveLookahead(){const far=+$('lookFar').value, near=+$('lookNear').value, radius=+$('nearRadius').value; const d=nearestBuoyDist(ship); const q=clamp(d/radius,0,1); return near*(1-q)+far*q;}
@@ -339,14 +397,15 @@ function crossedGate(prev,cur,g){const a0=signedAlong(prev,g),a1=signedAlong(cur
 function passCurrentGate(prev,cur){
   if(activeGate>=gates.length) return;
   const g=gates[activeGate];
-  const nearPass=(g.kind==='recovery'||g.kind==='escape'||g.kind==='goal')?24:14;
+  const nearPass=(g.kind===TEMP_KIND.RECOVERY||g.kind===TEMP_KIND.ESCAPE||g.kind==='goal')?24:14;
   if(crossedGate(prev,cur,g) || dist(cur,g)<nearPass){
     const passed=g; activeGate++; resetNormalMetrics();
     if(passed.origIdx!==undefined && passed.origIdx>=0) nextOrigIdx=Math.max(nextOrigIdx,passed.origIdx+1);
+    clampRuntimeIndices();
     if(recoveryMode && activeGate>=recoveryGateCount){
       const doneKind=tempKind;
-      recoveryMode=false; tempKind='none'; navMode='NORMAL';
-      if(doneKind==='escape'){
+      recoveryMode=false; tempKind=TEMP_KIND.NONE; navMode=NAV_MODE.NORMAL;
+      if(doneKind===TEMP_KIND.ESCAPE){
         modeText='安全退避完了 → 復帰再計算';
         triggerRecovery('安全退避後', false);
       }else{
@@ -358,24 +417,33 @@ function passCurrentGate(prev,cur){
   }
 }
 function findRejoinGate(){
-  const start=Math.max(nextOrigIdx,0); const end=Math.min(originalGates.length-1,start+(+$('searchAhead').value));
+  if(originalGates.length===0 || nextOrigIdx>=originalGates.length) return -1;
+  const start=safeOrigIndex(nextOrigIdx); const end=Math.min(originalGates.length-1,start+(+$('searchAhead').value));
   let bestIdx=start,bestScore=Infinity;
   const startPose={x:ship.x,y:ship.y,theta:ship.psi};
   for(let j=start;j<=end;j++){
-    const g=originalGates[j]; const targetPose={x:g.x,y:g.y,theta:g.theta};
+    const g=originalGates[j]; if(!g) continue;
+    const targetPose={x:g.x,y:g.y,theta:g.theta};
     const plan=dubinsPlan(startPose,targetPose,Rmin()); if(!plan) continue;
     const d=dist(ship,g);
     const headingPenalty=Math.abs(wrap(angleOf(sub(g,ship))-ship.psi))*40;
     const skipPenalty=(j-start)*15;
     const tooClosePenalty=Math.max(0,180-d)*0.5;
     const failedPenalty=failedTargets.includes(j)?260:0;
-    const score=plan.total + headingPenalty + skipPenalty + tooClosePenalty + failedPenalty;
+    const danger=+$('buoyDanger').value;
+    let buoyPenalty=0;
+    if(danger>0){
+      const minD=minBuoyDistanceOnDubins(plan,12);
+      if(minD<danger) buoyPenalty=(danger-minD)*80;
+    }
+    const score=plan.total + headingPenalty + skipPenalty + tooClosePenalty + failedPenalty + buoyPenalty;
     if(score<bestScore){bestScore=score; bestIdx=j;}
   }
   return bestIdx;
 }
 function generateRecoveryGates(rejoinIdx){
   const target=originalGates[rejoinIdx];
+  if(!target) return [];
   const startPose={x:ship.x,y:ship.y,theta:ship.psi};
   const targetPose={x:target.x,y:target.y,theta:target.theta};
   const plan=dubinsPlan(startPose,targetPose,Rmin());
@@ -397,37 +465,59 @@ function generateRecoveryGates(rejoinIdx){
 function triggerRecovery(reason='手動', fromFailure=false){
   if(!fromFailure){ recoveryRetryCount=0; failedTargets=[]; }
   const rejoin=findRejoinGate();
+  if(rejoin<0 || rejoin>=originalGates.length){
+    resetActiveToOriginal();
+    modeText=`復帰対象なし: ${reason}`;
+    return false;
+  }
   const rec=generateRecoveryGates(rejoin);
+  if(!rec.length){
+    modeText=`復帰生成失敗: ${reason}`;
+    return false;
+  }
   gates=[...rec,...originalGates.slice(rejoin)];
-  recoveryMode=true; tempKind='recovery'; navMode='RECOVERY'; recoveryGateCount=rec.length; activeGate=0;
+  recoveryMode=true; tempKind=TEMP_KIND.RECOVERY; navMode=NAV_MODE.RECOVERY; recoveryGateCount=rec.length; activeGate=0;
   currentRecoveryRejoin=rejoin;
   lastRejoin=`${rejoin+1}: ${originalGates[rejoin].label}`;
-  rebuildActivePath(ship); recoveries++; resetRecoveryMetrics(); resetNormalMetrics();
+  rebuildActivePath(ship); clampRuntimeIndices(); recoveries++; resetRecoveryMetrics(); resetNormalMetrics();
   modeText=`復帰再計算: ${reason}`;
+  return true;
 }
 function generateEscapeGates(reason='安全退避'){
   const nb=nearestBuoy(ship); let dir={x:Math.cos(ship.psi),y:Math.sin(ship.psi)};
   if(nb.buoy && nb.d>1e-6) dir=norm(sub(ship,nb.buoy));
   const escapeDist=+$('escapeDistance').value;
-  const target={x:ship.x+dir.x*escapeDist,y:ship.y+dir.y*escapeDist,theta:angleOf(dir)};
-  const plan=dubinsPlan({x:ship.x,y:ship.y,theta:ship.psi},target,Rmin());
+  const escapeTheta=angleOf(dir);
+  const target={x:ship.x+dir.x*escapeDist,y:ship.y+dir.y*escapeDist,theta:escapeTheta};
+  const startPose={x:ship.x,y:ship.y,theta:ship.psi};
+  const plan=dubinsPlan(startPose,target,Rmin());
   const maxSpacing=Math.max(20,+$('recoveryLength').value);
   const minCount=Math.max(3,Math.min(12,+$('recoveryCount').value));
-  const count=plan?Math.min(30,Math.max(minCount,Math.ceil(plan.total/maxSpacing))):minCount;
+  const fallbackArcLen=Math.abs(wrap(escapeTheta-ship.psi))*Rmin();
+  const fallbackTotal=fallbackArcLen+escapeDist;
+  const totalLen=plan?plan.total:fallbackTotal;
+  const count=plan?Math.min(30,Math.max(minCount,Math.ceil(plan.total/maxSpacing)))
+                  :Math.min(30,Math.max(minCount,Math.ceil(fallbackTotal/maxSpacing)));
   const out=[];
   for(let k=1;k<=count;k++){
     let p;
-    if(plan){p=poseOnDubins(plan,plan.total*k/(count+1));}
-    else {const q=k/(count+1); p={x:ship.x+dir.x*escapeDist*q,y:ship.y+dir.y*escapeDist*q,theta:angleOf(dir)};}
-    out.push({x:p.x,y:p.y,theta:p.theta,label:`安全退避 ${k}/${count}`,kind:'escape',origIdx:-1});
+    if(plan){
+      p=poseOnDubins(plan,plan.total*k/(count+1));
+    }else{
+      // Rmin-safe fallback: first turn with radius Rmin until facing away from the nearest buoy,
+      // then continue straight in the escape direction. This avoids a sharp straight-line fallback.
+      p=poseOnEscapeFallbackArc(startPose,escapeTheta,escapeDist,Rmin(),fallbackTotal*k/(count+1));
+    }
+    out.push({x:p.x,y:p.y,theta:p.theta,label:`安全退避${plan?'':'Rmin'} ${k}/${count}`,kind:'escape',origIdx:-1});
   }
+  if(!plan) modeText=`安全退避: Dubins不可→Rmin円弧退避`;
   return out;
 }
 function triggerEscape(reason='危険接近'){
   const esc=generateEscapeGates(reason);
-  gates=[...esc,...originalGates.slice(Math.max(nextOrigIdx,0))];
-  recoveryMode=true; tempKind='escape'; navMode='SAFE_ESCAPE'; recoveryGateCount=esc.length; activeGate=0;
-  lastRejoin='安全退避後に再探索'; rebuildActivePath(ship); recoveries++; resetRecoveryMetrics(); resetNormalMetrics();
+  gates=[...esc,...remainingOriginalGatesFrom(nextOrigIdx)];
+  recoveryMode=true; tempKind=TEMP_KIND.ESCAPE; navMode=NAV_MODE.SAFE_ESCAPE; recoveryGateCount=esc.length; activeGate=0;
+  lastRejoin='安全退避後に再探索'; rebuildActivePath(ship); clampRuntimeIndices(); recoveries++; resetRecoveryMetrics(); resetNormalMetrics();
   modeText=`安全退避: ${reason}`;
 }
 function handleRecoveryFailed(reason){
@@ -468,7 +558,7 @@ function updateNormalRecoveryDecision(dt){
     const Ld=dubinsLengthToGate(g);
     if(isFinite(Ld) && Ld > +$('dubinsRatioLimit').value*dGate){triggerRecovery(`Dubins比 ${ (Ld/dGate).toFixed(1) }`); return;}
   }
-  navMode = proj.d > +$('softThreshold').value ? 'WARNING' : 'NORMAL';
+  navMode = proj.d > +$('softThreshold').value ? NAV_MODE.WARNING : NAV_MODE.NORMAL;
 }
 function monitorTemporaryPath(dt){
   if(!recoveryMode || activeGate>=gates.length) return;
@@ -494,8 +584,8 @@ function monitorTemporaryPath(dt){
   lastRecoveryMetric=`ずれ${Math.round(proj.d)}m / 停滞${recoveryStuckTimer.toFixed(1)}s / 進行停滞${recoveryProgressTimer.toFixed(1)}s`;
 
   const danger=+$('buoyDanger').value; const nb=nearestBuoy(ship);
-  if(tempKind!=='escape' && danger>0 && nb.d<danger){triggerEscape(`復帰中ブイ接近 ${Math.round(nb.d)}m`); return;}
-  if(tempKind==='escape') return;
+  if(tempKind!==TEMP_KIND.ESCAPE && danger>0 && nb.d<danger){triggerEscape(`復帰中ブイ接近 ${Math.round(nb.d)}m`); return;}
+  if(tempKind===TEMP_KIND.ESCAPE) return;
   if(recoveryOffTimer > +$('recoveryHoldTime').value){handleRecoveryFailed(`復帰経路逸脱 ${Math.round(proj.d)}m`); return;}
   if(recoveryStuckTimer > +$('recoveryStuckTime').value){handleRecoveryFailed('復帰ゲート停滞'); return;}
   if(recoveryProgressTimer > +$('recoveryStuckTime').value){handleRecoveryFailed('復帰進行なし'); return;}
@@ -503,8 +593,12 @@ function monitorTemporaryPath(dt){
 }
 function stepSim(realDt){
   let remain=realDt*(+$('timeScale').value); const maxSub=0.20;
-  while(remain>1e-9){
-    const dt=Math.min(maxSub,remain); remain-=dt; simTime+=dt; recoveryCooldown=Math.max(0,recoveryCooldown-dt);
+  let guard=0; const maxLoops=1000;
+  while(remain>1e-9 && guard++<maxLoops){
+    const dt=Math.min(maxSub,remain);
+    if(!(dt>0)){modeText='内部保護: dt不正'; break;}
+    remain-=dt; simTime+=dt; recoveryCooldown=Math.max(0,recoveryCooldown-dt);
+    clampRuntimeIndices();
     if(activeGate>=gates.length){modeText='完了'; break;}
     const prev={x:ship.x,y:ship.y};
     ship.kappaCmd=control();
@@ -515,11 +609,12 @@ function stepSim(realDt){
     passCurrentGate(prev,ship);
     if(recoveryMode) monitorTemporaryPath(dt); else updateNormalRecoveryDecision(dt);
     if(!recoveryMode && activeGate<gates.length && !modeText.includes('復帰') && !modeText.includes('退避')){
-      modeText = navMode==='WARNING' ? 'WARNING: 通常追従で復帰試行中' : '通常ゲート追従';
+      modeText = navMode===NAV_MODE.WARNING ? 'WARNING: 通常追従で復帰試行中' : '通常ゲート追従';
     }
   }
+  if(guard>=maxLoops){modeText='内部保護: stepSim最大反復で停止';}
 }
-function resetSim(){buildScenario(); activeGate=0; trail=[{x:ship.x,y:ship.y}]; simTime=0; recoveries=0; recoveryFailures=0; recoveryRetryCount=0; failedTargets=[]; recoveryCooldown=0; lastRejoin='-'; lastOff=0; lastRecoveryMetric='-'; tempKind='none'; navMode='NORMAL'; resetNormalMetrics(); resetRecoveryMetrics(); modeText='初期化'; drawAll(); updateUI();}
+function resetSim(){buildScenario(); activeGate=0; trail=[{x:ship.x,y:ship.y}]; simTime=0; recoveries=0; recoveryFailures=0; recoveryRetryCount=0; failedTargets=[]; recoveryCooldown=0; lastRejoin='-'; lastOff=0; lastRecoveryMetric='-'; tempKind=TEMP_KIND.NONE; navMode=NAV_MODE.NORMAL; resetNormalMetrics(); resetRecoveryMetrics(); modeText='初期化'; drawAll(); updateUI();}
 
 function computeGlobalView(){const all=[...route,...originalGates]; const xs=all.map(p=>p.x), ys=all.map(p=>p.y); const minX=Math.min(...xs)-250,maxX=Math.max(...xs)+250,minY=Math.min(...ys)-250,maxY=Math.max(...ys)+250; globalView={cx:(minX+maxX)/2,cy:(minY+maxY)/2,span:Math.max(maxX-minX,maxY-minY)};}
 function makeView(canvas,ctx,cx,cy,span){const scale=Math.min(canvas.width,canvas.height)*0.90/span; return{canvas,ctx,cx,cy,scale,X:x=>canvas.width/2+(x-cx)*scale,Y:y=>canvas.height/2-(y-cy)*scale,S:d=>d*scale};}
