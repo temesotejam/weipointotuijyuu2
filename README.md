@@ -1,5 +1,3 @@
----
-
 # Waypoint Following / Rmin Gate Route Simulator
 
 GitHub Pages Demo:
